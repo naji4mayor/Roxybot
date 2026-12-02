@@ -3,23 +3,15 @@ import { createEmbed } from '../../utils/embeds.js';
 import { getGuildConfig, setGuildConfig } from '../../services/config/guildConfig.js';
 import { withErrorHandling, createError, ErrorTypes } from '../../utils/errorHandler.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
-import { logger } from '../../utils/logger.js';
 import { SPIN_TABLES, SPIN_TYPE_LABELS, SPIN_RARITY_WEIGHTS, SPIN_RARITY_COLORS, getSpinTable, normalizeSpinType, getSpinTypes } from '../../config/ocSpin.js';
 
-function getTypeOption(option, required = true) {
+function getTypeOption(option, required = true, autocomplete = false) {
     return option
         .setName('type')
         .setDescription('Category key, such as race or a custom category')
         .setRequired(required)
+        .setAutocomplete(autocomplete)
         .setMaxLength(32);
-}
-
-function getListTypeOption(option) {
-    return option
-        .setName('type')
-        .setDescription('Choose a built-in spin category')
-        .setRequired(false)
-        .addChoices(...Object.entries(SPIN_TYPE_LABELS).map(([value, name]) => ({ name, value })));
 }
 
 function getConfiguredTables(config) {
@@ -30,6 +22,7 @@ export default {
     data: new SlashCommandBuilder()
         .setName('spin-config')
         .setDescription('Customize the results and rarities for spin categories')
+        .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
         .addSubcommand(subcommand => subcommand
             .setName('create')
             .setDescription('Create a new custom spin category')
@@ -73,12 +66,7 @@ export default {
         .addSubcommand(subcommand => subcommand
             .setName('list')
             .setDescription('Show the current results and rarities')
-            .addStringOption(getListTypeOption)
-            .addStringOption(option => option
-                .setName('custom_type')
-                .setDescription('Optional custom category key instead of a built-in category')
-                .setRequired(false)
-                .setMaxLength(32)))
+            .addStringOption(option => getTypeOption(option, false, true)))
         .addSubcommand(subcommand => subcommand
             .setName('rename')
             .setDescription('Change the display name of a spin category')
@@ -90,53 +78,58 @@ export default {
                 .setMaxLength(32))),
     category: 'Fun',
 
+    async autocomplete(interaction, client) {
+        if (interaction.options.getSubcommand() !== 'list') {
+            await interaction.respond([]);
+            return;
+        }
+
+        const guildConfig = await getGuildConfig(client, interaction.guildId);
+        const search = String(interaction.options.getFocused() || '').toLowerCase();
+        const choices = getSpinTypes(guildConfig)
+            .map(type => {
+                const label = getSpinTypeLabel(guildConfig, type);
+                return {
+                    name: `${label} (${type})`.slice(0, 100),
+                    value: type,
+                    searchText: `${label} ${type}`.toLowerCase(),
+                };
+            })
+            .filter(choice => choice.searchText.includes(search))
+            .slice(0, 25)
+            .map(({ name, value }) => ({ name, value }));
+
+        await interaction.respond(choices);
+    },
+
     execute: withErrorHandling(async (interaction, config, client) => {
         const deferred = await InteractionHelper.safeDefer(interaction);
         if (!deferred) return;
 
-        const subcommand = interaction.options.getSubcommand();
-        if (subcommand !== 'list' && !interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
             throw createError('Missing permission', ErrorTypes.PERMISSION, 'You need the **Manage Server** permission to customize spin categories.');
         }
 
-        const selectedType = subcommand === 'list'
-            ? interaction.options.getString('custom_type') || interaction.options.getString('type')
-            : interaction.options.getString('type');
-        if (subcommand === 'list' && interaction.options.getString('custom_type') && interaction.options.getString('type')) {
-            throw createError('Choose one category', ErrorTypes.VALIDATION, 'Choose either a built-in category from the dropdown or enter a custom category key, not both.');
-        }
-        const type = normalizeSpinType(selectedType);
         const guildConfig = await getGuildConfig(client, interaction.guildId);
+        const type = normalizeSpinType(interaction.options.getString('type'));
+        const subcommand = interaction.options.getSubcommand();
         const tables = getConfiguredTables(guildConfig);
 
         if (subcommand === 'list') {
-            try {
-                const spinTypes = type ? [type] : getSpinTypes(guildConfig);
-                const knownTypes = getSpinTypes(guildConfig);
-                if (spinTypes.some(spinType => !knownTypes.includes(spinType))) {
-                    throw createError('Invalid spin type', ErrorTypes.VALIDATION, 'That spin category does not exist.');
-                }
+            const spinTypes = type ? [type] : getSpinTypes(guildConfig);
+            const knownTypes = getSpinTypes(guildConfig);
+            if (spinTypes.some(spinType => !knownTypes.includes(spinType))) {
+                throw createError('Invalid spin type', ErrorTypes.VALIDATION, 'That spin category does not exist.');
+            }
 
-                const embeds = spinTypes.flatMap(spinType => buildSpinListEmbeds(guildConfig, spinType));
-                for (let index = 0; index < embeds.length; index += 10) {
-                    const batch = embeds.slice(index, index + 10);
-                    if (index === 0) {
-                        await InteractionHelper.safeEditReply(interaction, { embeds: batch });
-                    } else {
-                        await interaction.followUp({ embeds: batch });
-                    }
+            const embeds = spinTypes.flatMap(spinType => buildSpinListEmbeds(guildConfig, spinType));
+            for (let index = 0; index < embeds.length; index += 10) {
+                const batch = embeds.slice(index, index + 10);
+                if (index === 0) {
+                    await InteractionHelper.safeEditReply(interaction, { embeds: batch });
+                } else {
+                    await interaction.followUp({ embeds: batch });
                 }
-            } catch (error) {
-                logger.error('Spin list display failed', {
-                    command: 'spin-config',
-                    subcommand,
-                    selectedType: type || 'all',
-                    guildId: interaction.guildId,
-                    traceId: interaction.traceId,
-                    error: error.message,
-                    stack: error.stack,
-                });
-                throw error;
             }
             return;
         }
